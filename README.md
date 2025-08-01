@@ -6,19 +6,29 @@ A Model Context Protocol (MCP) server that proxies multiple Language Server Prot
 
 ## Features
 
-- **Multi-LSP Support**: Connect to multiple LSP servers simultaneously
+- **Multi-LSP Support**: Connect to multiple LSP servers simultaneously via Microsoft's MultiLSP library
 - **Automatic Language Detection**: Routes requests to appropriate LSP based on file extension
-- **Core LSP Features**:
+- **Enhanced LSP Features**:
   - Go to Definition
   - Find References
   - Hover Information
-  - Diagnostics (errors/warnings)
   - Document Symbols
-  - Document Formatting
+  - Code Completions
+  - Workspace Symbol Search
+- **Smart Workspace Detection**: Automatically finds project roots based on language-specific markers
 - **TOML Configuration**: Simple configuration format
-- **Async Architecture**: Efficient handling of multiple concurrent requests
+- **Async Architecture**: Native async/await support for efficient concurrent operations
+- **Robust Go Support**: Properly handles gopls with automatic workspace configuration
 
 ## Installation
+
+### Prerequisites
+
+1. **Python 3.11+** - Required for the proxy server
+2. **Go** (optional) - If you want to use Go language features
+3. **Node.js** (optional) - If you want to use TypeScript/JavaScript features
+
+### Install the Proxy
 
 Using uv (recommended):
 
@@ -36,6 +46,18 @@ Using pip:
 pip install mcp-lsp-proxy
 ```
 
+### Quick Start
+
+1. Create a configuration file:
+```bash
+mcp-lsp-proxy --init
+```
+
+2. Test the server:
+```bash
+mcp-lsp-proxy
+```
+
 ## Configuration
 
 Create a `mcp-lsp-config.toml` file:
@@ -51,48 +73,44 @@ max_restart_attempts = 3
 # Python LSP
 [lsp.python]
 name = "Python LSP"
-command = ["pylsp", "--stdio"]
 languages = ["python", "py"]
 
 # TypeScript/JavaScript LSP
 [lsp.typescript]
 name = "TypeScript LSP"
-command = ["typescript-language-server", "--stdio"]
 languages = ["typescript", "javascript", "ts", "js", "tsx", "jsx"]
 
-# Go LSP (gopls)
+# Go LSP
 [lsp.go]
-name = "gopls"
-command = ["gopls"]
+name = "Go LSP"
 languages = ["go"]
-# Optional: additional arguments
-# args = ["-remote=auto"]
-# Optional: environment variables  
-# env = { GOPROXY = "https://proxy.golang.org" }
+
+# Rust LSP
+[lsp.rust]
+name = "Rust LSP"
+languages = ["rust", "rs"]
 
 # Add more LSP servers as needed
 ```
 
 ### Advanced Configuration
 
-Each LSP server configuration supports:
-- `command`: The command to run the LSP server
+With MultiLSP backend, configuration is simplified:
+- `name`: Display name for the language
 - `languages`: List of language identifiers or file extensions
-- `workspace_folders`: Optional list of workspace folders
-- `initialization_options`: LSP-specific initialization options
-- `args`: Additional command line arguments
-- `env`: Environment variables to set
 
-Example with all options:
-```toml
-[lsp.go]
-name = "gopls"
-command = ["gopls", "serve"]
-languages = ["go"]
-args = ["-remote=auto", "-logfile=/tmp/gopls.log"]
-env = { GOPROXY = "https://proxy.golang.org" }
-workspace_folders = ["/path/to/go/project"]
-```
+MultiLSP automatically handles:
+- Language server installation and management
+- Workspace detection and configuration
+- Server-specific initialization options
+- Environment setup
+
+The proxy will automatically detect workspace roots based on language-specific markers:
+- Go: `go.mod`
+- Python: `pyproject.toml`, `setup.py`, `requirements.txt`
+- TypeScript/JavaScript: `package.json`, `tsconfig.json`
+- Rust: `Cargo.toml`
+- Java: `pom.xml`, `build.gradle`
 
 To create a default configuration:
 
@@ -100,31 +118,119 @@ To create a default configuration:
 mcp-lsp-proxy --init
 ```
 
-## Usage
+## Integration Guide
 
-### Standalone Server
+### Claude Desktop
 
-```bash
-# Run with default config
-mcp-lsp-proxy
+1. **Find your configuration file:**
+   - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+   - Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+   - Linux: `~/.config/Claude/claude_desktop_config.json`
 
-# Run with custom config
-mcp-lsp-proxy --config /path/to/config.toml
-```
-
-### With Claude Desktop
-
-Add to your Claude Desktop configuration (`~/Library/Application Support/Claude/claude_desktop_config.json`):
+2. **Add the LSP proxy configuration:**
 
 ```json
 {
   "mcpServers": {
     "lsp-proxy": {
       "command": "mcp-lsp-proxy",
-      "args": ["--config", "/path/to/mcp-lsp-config.toml"]
+      "args": ["--config", "/path/to/mcp-lsp-config.toml"],
+      "env": {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
     }
   }
 }
+```
+
+3. **Restart Claude Desktop** to load the new configuration.
+
+4. **Verify it's working** by asking Claude to analyze code in your project.
+
+### Claude Code (CLI)
+
+Claude Code is Anthropic's official CLI tool. You can configure MCP servers in several ways:
+
+1. **Using the CLI wizard:**
+   ```bash
+   claude mcp add
+   ```
+
+2. **Adding directly via command:**
+   ```bash
+   claude mcp add-json lsp-proxy '{"command":"mcp-lsp-proxy","args":["--config","/path/to/mcp-lsp-config.toml"]}'
+   ```
+
+3. **Project configuration (`.mcp.json` in project root):**
+   ```json
+   {
+     "mcpServers": {
+       "lsp-proxy": {
+         "command": "mcp-lsp-proxy",
+         "args": ["--config", "./mcp-lsp-config.toml"],
+         "env": {
+           "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+         }
+       }
+     }
+   }
+   ```
+
+4. **Using with Claude Code:**
+   ```bash
+   claude --mcp-config /path/to/mcp-config.json
+   ```
+
+### Other MCP Clients
+
+For any MCP-compatible client, use these settings:
+
+- **Command**: `mcp-lsp-proxy`
+- **Arguments**: `["--config", "/path/to/config.toml"]`
+- **Protocol**: stdio (standard input/output)
+
+### Troubleshooting Integration
+
+1. **Check server is running:**
+   ```bash
+   mcp-lsp-proxy --config your-config.toml
+   ```
+   You should see: `MCP-LSP Proxy (MultiLSP) started`
+
+2. **Verify language servers:**
+   - For Go: `which go` should return a path
+   - For Python: MultiLSP handles this automatically
+   - For TypeScript: `which node` should return a path
+
+3. **Check logs:**
+   Set `log_level = "DEBUG"` in your config file for detailed logging.
+
+## Usage Examples
+
+Once integrated, you can use these commands with your AI assistant:
+
+### Navigating Code
+
+```
+"Go to the definition of the calculate function in main.py"
+"Find all references to the User class"
+"Show me what the process_data function does" (uses hover)
+```
+
+### Exploring Codebases
+
+```
+"What symbols are defined in this file?"
+"Search for all functions that contain 'parse' in their name"
+"Show me all the methods of the Calculator class"
+```
+
+### Getting Help While Coding
+
+```
+"What completions are available after 'math.'?"
+"What parameters does this function take?"
+"Find where this variable is defined"
 ```
 
 ## Available Tools
@@ -224,13 +330,41 @@ Document symbols:
 • CONSTANTS (Variable)
 ```
 
-### `format_document`
-Format an entire document.
+### `get_completions`
+Get code completions at a position.
 
 **Parameters:**
 - `uri`: File URI
-- `tab_size`: Tab size (default: 4)
-- `insert_spaces`: Use spaces instead of tabs (default: true)
+- `line`: Line number (0-indexed)
+- `character`: Character position (0-indexed)
+
+**Example output:**
+```
+Available completions:
+• Add (Method) - func (c Calculator) Add(a, b int) int
+• Multiply (Method) - func (c Calculator) Multiply(a, b int) int
+• String (Method) - func (c Calculator) String() string
+... and 5 more
+```
+
+### `search_workspace_symbols`
+Search for symbols across the entire workspace.
+
+**Parameters:**
+- `query`: Search query string
+- `workspace`: Workspace path (optional, auto-detected if not provided)
+
+**Example output:**
+```
+Found 3 symbol(s) matching 'Add':
+
+/path/to/project/calculator.go:
+  • Add (Function) - Line 15, Col 1
+  • AddNumbers (Function) - Line 42, Col 1
+
+/path/to/project/math/utils.go:
+  • AddFloat (Function) - Line 8, Col 1
+```
 
 ## Language Server Setup
 
@@ -300,33 +434,43 @@ uv run mypy .
 
 ## Architecture
 
-The MCP-LSP Proxy acts as a bridge between AI assistants using the Model Context Protocol (MCP) and language servers implementing the Language Server Protocol (LSP). It multiplexes multiple LSP servers through a single MCP interface.
+The MCP-LSP Proxy acts as a bridge between AI assistants using the Model Context Protocol (MCP) and language servers implementing the Language Server Protocol (LSP). It uses Microsoft's MultiLSP library to handle the complex LSP protocol implementation.
 
 ```
 ┌─────────────────┐         ┌──────────────────┐         ┌──────────────┐
 │   AI Assistant  │◄────────┤  MCP-LSP Proxy   ├────────►│ LSP Servers  │
-│  (MCP Client)   │  MCP    │                  │  LSP    │              │
+│  (MCP Client)   │  MCP    │   (MultiLSP)     │  LSP    │              │
 └─────────────────┘         └──────────────────┘         └──────────────┘
 ```
 
+### Why MultiLSP?
+
+This project uses [Microsoft's MultiLSP](https://github.com/microsoft/multilspy) library instead of implementing LSP from scratch because:
+
+1. **Automatic Language Server Management** - MultiLSP downloads and manages language servers automatically
+2. **Unified API** - Same interface for all languages (Python, Go, TypeScript, Rust, etc.)
+3. **Battle-tested** - Used by Microsoft for AI coding scenarios
+4. **Simplified Configuration** - No need to specify LSP server commands or installation paths
+5. **Better Error Handling** - Clear error messages when dependencies are missing
+
 ### Core Components
 
-1. **MCPLSPServer** (`server.py`) - Main server that exposes LSP functionality as MCP tools
-   - MCP tool registration and handling
-   - Request routing based on file extensions
-   - Document lifecycle management
+1. **MCPMultiLSPServer** (`server.py`) - Main server using Microsoft's MultiLSP
+   - MCP tool registration and handling via list_tools/call_tool pattern
+   - Automatic workspace detection and management
+   - Language server lifecycle handled by MultiLSP
 
-2. **LSPConnection** (`lsp_connection.py`) - Manages individual LSP connections
-   - Subprocess lifecycle management
-   - Request/response correlation
-   - Automatic restart on failure
+2. **WorkspaceManager** - Smart workspace detection
+   - Finds project roots based on language markers (go.mod, package.json, etc.)
+   - Caches workspace paths for performance
+   - Handles URI to path conversions
 
-3. **LSPProtocol** (`lsp_protocol.py`) - Implements the LSP wire protocol
-   - Message framing (Content-Length headers)
-   - JSON-RPC 2.0 encoding/decoding
-   - Buffered reading for efficiency
+3. **MultiLSP Integration** - Leverages Microsoft's library
+   - Handles all LSP protocol communication
+   - Manages language server subprocesses
+   - Provides unified async API
 
-4. **Configuration** (`config.py`) - TOML-based configuration with validation
+4. **Configuration** (`config.py`) - Simplified TOML configuration
 
 ### Performance Optimizations
 
@@ -346,24 +490,22 @@ Contributions are welcome! Please:
 
 ## Known Limitations
 
-### Language Server Specific
+### MultiLSP Integration
 
-- **gopls (Go LSP)**: May return "no views" error in certain configurations. This is a known limitation of gopls when used outside traditional editor workflows. Ensure your Go workspace has proper module structure with a `go.mod` file. Real projects with proper Go module structure work fine.
+- **Language Support**: Limited to languages supported by MultiLSP (Python, Go, TypeScript, JavaScript, Rust, Java, C#, Ruby, Dart, Kotlin)
+- **Python Version**: MultiLSP requires Python 3.8-3.10 for full compatibility, though it works with 3.11+ in most cases
 
 ### Feature Limitations  
 
-- **Limited LSP Features**: Not all LSP features are exposed as MCP tools yet. Currently missing:
-  - Code actions (refactorings, fixes)
+- **Missing LSP Features**: Some advanced LSP features are not yet exposed:
+  - Code actions (refactorings, fixes) 
   - Rename symbol across files
-  - Workspace symbol search
-  - Code completion (less useful for AI assistants)
+  - Document formatting
+  - Diagnostics (errors/warnings)
   
-- **Document Lifecycle**: Currently implements basic `textDocument/didOpen` but not:
-  - `textDocument/didChange` - Live document edits
-  - `textDocument/didClose` - Document cleanup
-  - This means LSPs see a snapshot of files at open time, not live edits
+- **Document Lifecycle**: MultiLSP handles document synchronization internally, but doesn't expose live edits to the MCP layer
 
-- **File Monitoring**: The proxy doesn't actively monitor file changes. Document updates are checked when the file is accessed again.
+- **Workspace-Centric**: Each language server instance is tied to a specific workspace root. The proxy automatically detects and manages multiple workspaces.
 
 ### Performance Considerations
 
@@ -401,13 +543,18 @@ While the architecture includes TODOs for caching and connection pooling, these 
 
 ## Supported Language Servers
 
-Tested and working:
-- **Python**: `pylsp` (Python LSP Server)
-- **TypeScript/JavaScript**: `typescript-language-server`
-- **Rust**: `rust-analyzer`
+With MultiLSP backend, the following languages are supported out-of-the-box:
+- **Python**: Via Jedi Language Server (automatically managed)
+- **Go**: Via gopls (fully working with proper workspace detection)
+- **TypeScript/JavaScript**: Via TypeScript Language Server
+- **Rust**: Via rust-analyzer
+- **Java**: Via Eclipse JDT.LS
+- **C#**: Via OmniSharp
+- **Ruby**: Via Solargraph
+- **Dart**: Via Dart Language Server
+- **Kotlin**: Via Kotlin Language Server
 
-Partially working:
-- **Go**: `gopls` (see limitations above)
+MultiLSP handles downloading and configuring these language servers automatically.
 
 ## License
 

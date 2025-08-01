@@ -1,0 +1,20 @@
+# Test configuration for MCP-LSP proxy
+
+[proxy]
+log_level = "DEBUG"
+timeout = 10.0
+
+# Python LSP
+[lsp.python]
+name = "Python LSP"
+languages = ["python", "py"]
+
+# Go LSP  
+[lsp.go]
+name = "Go LSP"
+languages = ["go"]
+
+# TypeScript/JavaScript
+[lsp.typescript]
+name = "TypeScript LSP"
+languages = ["typescript", "javascript", "ts", "js", "tsx", "jsx"]

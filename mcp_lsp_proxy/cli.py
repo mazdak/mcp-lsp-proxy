@@ -1,4 +1,4 @@
-"""CLI entry point for MCP-LSP proxy."""
+"""CLI entry point for MCP-LSP proxy with MultiLSP backend."""
 
 import asyncio
 import argparse
@@ -6,81 +6,129 @@ import logging
 import sys
 from pathlib import Path
 
-from rich.console import Console
-from rich.logging import RichHandler
-
-from .config import ProxyConfig, create_default_config
-from .server import MCPLSPServer
-
-console = Console()
+from .config import Config
+from .server import MCPMultiLSPServer
 
 
-def setup_logging(level: str):
-    """Set up logging with rich handler."""
+def setup_logging(level: str) -> None:
+    """Set up logging."""
     logging.basicConfig(
         level=level,
-        format="%(message)s",
-        handlers=[RichHandler(console=console, rich_tracebacks=True)],
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
 
-async def async_main(args):
+async def async_main(args) -> None:
     """Async main function."""
     # Load configuration
     config_path = Path(args.config)
 
-    if not config_path.exists():
-        console.print(f"[red]Configuration file not found: {config_path}[/red]")
+    if args.init:
+        # Create default config
+        create_default_config(config_path)
+        return
 
-        if args.init:
-            # Create default config
-            config_path.parent.mkdir(parents=True, exist_ok=True)
-            config_path.write_text(create_default_config())
-            console.print(f"[green]Created default configuration at: {config_path}[/green]")
-            console.print("Please edit the configuration and run again.")
-            return
-        else:
-            console.print("Use --init to create a default configuration.")
-            sys.exit(1)
+    if not config_path.exists():
+        print(f"Configuration file not found: {config_path}")
+        print("Run with --init to create a default configuration")
+        sys.exit(1)
 
     try:
-        config = ProxyConfig.from_toml(config_path)
+        config = Config.from_toml(config_path)
     except Exception as e:
-        console.print(f"[red]Failed to load configuration: {e}[/red]")
+        print(f"Error loading configuration: {e}")
         sys.exit(1)
 
     # Set up logging
-    setup_logging(config.log_level)
+    setup_logging(config.proxy.log_level)
 
     # Create and run server
-    server = MCPLSPServer(config)
-
+    server = MCPMultiLSPServer(config)
+    
     try:
-        console.print("[green]Starting MCP-LSP proxy server...[/green]")
         await server.run()
     except KeyboardInterrupt:
-        console.print("\n[yellow]Shutting down...[/yellow]")
+        logging.info("Server stopped by user")
     except Exception as e:
-        console.print(f"[red]Server error: {e}[/red]")
-        logging.exception("Server error")
-    finally:
-        await server.shutdown()
-        console.print("[green]Server stopped.[/green]")
+        logging.error(f"Server error: {e}")
+        sys.exit(1)
 
 
-def main():
+def create_default_config(path: Path) -> None:
+    """Create a default configuration file."""
+    config_content = '''# MCP-LSP Proxy Configuration (MultiLSP backend)
+
+[proxy]
+log_level = "INFO"
+timeout = 30.0
+
+# Python Language Server
+[lsp.python]
+name = "Python LSP"
+languages = ["python", "py"]
+
+# TypeScript/JavaScript Language Server
+[lsp.typescript]
+name = "TypeScript LSP"
+languages = ["typescript", "javascript", "ts", "js", "tsx", "jsx"]
+
+# Go Language Server
+[lsp.go]
+name = "Go LSP"
+languages = ["go"]
+
+# Rust Language Server
+[lsp.rust]
+name = "Rust LSP"
+languages = ["rust", "rs"]
+
+# Java Language Server
+[lsp.java]
+name = "Java LSP"
+languages = ["java"]
+
+# C# Language Server
+[lsp.csharp]
+name = "C# LSP"
+languages = ["cs"]
+
+# Ruby Language Server
+[lsp.ruby]
+name = "Ruby LSP"
+languages = ["rb", "ruby"]
+
+# Add more language servers as needed
+'''
+    
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(config_content)
+    print(f"Created default configuration at: {path}")
+
+
+def main() -> None:
     """Main entry point."""
     parser = argparse.ArgumentParser(
-        description="MCP-LSP Proxy: Bridge Language Server Protocol to Model Context Protocol"
+        description="MCP-LSP Proxy Server with MultiLSP backend",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  mcp-lsp-proxy                    # Run with default config
+  mcp-lsp-proxy --init             # Create default configuration
+  mcp-lsp-proxy --config my.toml   # Use custom config file
+        """,
     )
+
     parser.add_argument(
         "--config",
-        "-c",
         type=str,
         default="mcp-lsp-config.toml",
         help="Path to configuration file (default: mcp-lsp-config.toml)",
     )
-    parser.add_argument("--init", action="store_true", help="Create a default configuration file")
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="Create a default configuration file and exit",
+    )
 
     args = parser.parse_args()
 
@@ -88,7 +136,10 @@ def main():
     try:
         asyncio.run(async_main(args))
     except KeyboardInterrupt:
-        pass
+        pass  # Exit cleanly
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

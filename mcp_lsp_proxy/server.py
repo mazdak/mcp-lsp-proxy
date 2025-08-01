@@ -1,4 +1,9 @@
-"""MCP server implementation exposing LSP functionality."""
+"""
+MCP-LSP Proxy Server using MultiLSP backend.
+
+This module provides a Model Context Protocol (MCP) server that uses Microsoft's
+MultiLSP library to provide Language Server Protocol (LSP) functionality.
+"""
 
 import asyncio
 import logging
@@ -7,219 +12,224 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 from urllib.parse import urlparse, unquote
 
-import aiofiles
 from mcp.server import Server
-import mcp.types as types
+from mcp.server.stdio import stdio_server
+from mcp.types import TextContent, Tool
+from multilspy import LanguageServer
+from multilspy.multilspy_config import MultilspyConfig
+from multilspy.multilspy_logger import MultilspyLogger
 
-from .config import ProxyConfig
-from .lsp_connection import LSPConnection
-from .connection_pool import ConnectionPool
+from .config import Config
+
 
 logger = logging.getLogger(__name__)
 
 
-async def aio_path_exists(path: Path) -> bool:
-    """Async check if path exists."""
-    return await asyncio.to_thread(path.exists)
+class WorkspaceManager:
+    """Manages workspace detection and caching."""
+    
+    def __init__(self) -> None:
+        self.workspace_cache: Dict[str, str] = {}
+        self.workspace_markers = {
+            "go": ["go.mod"],
+            "python": ["pyproject.toml", "setup.py", "requirements.txt"],
+            "typescript": ["package.json", "tsconfig.json"],
+            "javascript": ["package.json"],
+            "rust": ["Cargo.toml"],
+            "java": ["pom.xml", "build.gradle"],
+        }
+    
+    def find_workspace(self, file_uri: str, language: str) -> str:
+        """Find the workspace root for a given file URI."""
+        if file_uri in self.workspace_cache:
+            return self.workspace_cache[file_uri]
+        
+        # Convert URI to path
+        path = self._uri_to_path(file_uri)
+        if not path:
+            return os.getcwd()
+        
+        # Look for language-specific markers
+        markers = self.workspace_markers.get(language, [])
+        for parent in Path(path).parents:
+            for marker in markers:
+                if (parent / marker).exists():
+                    workspace = str(parent)
+                    self.workspace_cache[file_uri] = workspace
+                    return workspace
+        
+        # Default to parent directory of the file
+        workspace = str(Path(path).parent)
+        self.workspace_cache[file_uri] = workspace
+        return workspace
+    
+    def _uri_to_path(self, uri: str) -> Optional[str]:
+        """Convert file:// URI to local path."""
+        if not uri.startswith("file://"):
+            return None
+        
+        parsed = urlparse(uri)
+        path = unquote(parsed.path)
+        
+        # Handle Windows paths
+        if parsed.netloc and os.name == 'nt':
+            path = f"{parsed.netloc}{path}"
+        
+        return path
 
 
-class LSPError(Exception):
-    """Base exception for LSP-related errors."""
-
-    def __init__(self, message: str, method: Optional[str] = None, server: Optional[str] = None):
-        super().__init__(message)
-        self.method = method
-        self.server = server
-        self.message = message
-
-
-class LSPTimeoutError(LSPError):
-    """LSP request timeout error."""
-
-    pass
-
-
-class LSPConnectionError(LSPError):
-    """LSP connection error."""
-
-    pass
-
-
-class LSPValidationError(LSPError):
-    """LSP request validation error."""
-
-    pass
-
-
-class MCPLSPServer:
-    """MCP server that proxies LSP functionality."""
-
-    def __init__(self, config: ProxyConfig):
+class MCPMultiLSPServer:
+    """MCP server that proxies LSP requests using MultiLSP."""
+    
+    def __init__(self, config: Config):
         self.config = config
         self.server = Server("mcp-lsp-proxy")
-        self.lsp_connections: Dict[str, LSPConnection] = {}
-        self.connection_pool = ConnectionPool()
-        self.language_map = config.get_language_map()
-        # Pre-compute extension to server mapping for O(1) lookups
-        self._extension_map: Dict[str, str] = self._build_extension_map()
-        # Track document state for lifecycle management
-        self._document_versions: Dict[str, Dict[str, int]] = {}  # {lsp_name: {uri: version}}
-        self._document_content: Dict[str, str] = {}  # {uri: content}
-        self._setup_handlers()
+        self.multilspy_logger = MultilspyLogger()
+        self.workspace_manager = WorkspaceManager()
+        
+        # Cache of language servers by (language, workspace) tuple
+        self.language_servers: Dict[tuple[str, str], LanguageServer] = {}
+        
+        # Map extensions to languages
+        self.extension_map = self._build_extension_map()
+        
+        # Set up logging
+        log_level = getattr(logging, config.proxy.log_level.upper())
+        logging.basicConfig(level=log_level)
+        
+        # Register handlers
+        self._register_handlers()
     
     def _build_extension_map(self) -> Dict[str, str]:
-        """Build a direct extension to server ID mapping."""
+        """Build a map from file extensions to language identifiers."""
         ext_map = {}
         
-        # Direct mappings from language_map
-        for lang, server_id in self.language_map.items():
-            ext_map[lang.lower()] = server_id
-        
-        # Add common aliases for better performance
-        aliases = {
-            "py": "python",
+        # MultiLSP language names
+        language_mapping = {
             "python": "python",
-            "js": "javascript", 
-            "javascript": "javascript",
-            "ts": "typescript",
+            "py": "python",
             "typescript": "typescript",
-            "jsx": "javascript",
+            "ts": "typescript",
+            "javascript": "javascript",
+            "js": "javascript",
             "tsx": "typescript",
-            "rs": "rust",
-            "rust": "rust",
+            "jsx": "javascript",
             "go": "go",
+            "rust": "rust",
+            "rs": "rust",
             "java": "java",
+            "cs": "csharp",
+            "rb": "ruby",
+            "dart": "dart",
+            "kt": "kotlin",
             "cpp": "cpp",
-            "cc": "cpp",
-            "cxx": "cpp",
             "c": "c",
             "h": "c",
             "hpp": "cpp",
-            "cs": "csharp",
-            "rb": "ruby",
-            "php": "php",
-            "swift": "swift",
-            "kt": "kotlin",
-            "r": "r",
-            "m": "objective-c",
-            "mm": "objective-cpp",
-            "scala": "scala",
-            "dart": "dart",
-            "lua": "lua",
-            "perl": "perl",
-            "pl": "perl",
-            "sh": "bash",
-            "bash": "bash",
-            "zsh": "bash",
-            "fish": "bash",
-            "ps1": "powershell",
-            "yaml": "yaml",
-            "yml": "yaml",
-            "json": "json",
-            "xml": "xml",
-            "html": "html",
-            "htm": "html",
-            "css": "css",
-            "scss": "scss",
-            "sass": "sass",
-            "less": "less",
-            "md": "markdown",
-            "markdown": "markdown",
-            "tex": "latex",
-            "rst": "restructuredtext",
-            "sql": "sql",
-            "graphql": "graphql",
-            "vim": "vim",
-            "dockerfile": "dockerfile",
-            "makefile": "makefile",
-            "cmake": "cmake",
-            "ini": "ini",
-            "toml": "toml",
-            "properties": "properties",
-            "gradle": "gradle",
         }
         
-        # Map aliases to actual server IDs if they exist
-        for alias, lang in aliases.items():
-            if lang in self.language_map:
-                ext_map[alias] = self.language_map[lang]
+        # Build extension map from config
+        for server_id, server_config in self.config.lsp.items():
+            for lang in server_config.languages:
+                if lang in language_mapping:
+                    ext_map[lang] = language_mapping[lang]
         
         return ext_map
-
-    def _get_file_extension(self, uri: str) -> Optional[str]:
-        """Extract file extension from URI."""
-        try:
-            # Validate URI format
-            if not uri or not isinstance(uri, str):
-                return None
-            
-            parsed = urlparse(uri)
-            
-            # Only accept file:// URIs for security
-            if parsed.scheme and parsed.scheme != "file":
-                logger.warning(f"Rejecting non-file URI scheme: {parsed.scheme}")
-                return None
-            
-            path = unquote(parsed.path)
-            
-            # Sanitize path - remove any dangerous patterns
-            if ".." in path or path.startswith("~"):
-                logger.warning(f"Rejecting potentially dangerous path: {path}")
-                return None
-            
-            p = Path(path)
-
-            # Handle dotfiles like .gitignore
-            if p.name.startswith(".") and p.suffix == "":
-                return p.name[1:]  # Return everything after the dot
-
-            # Handle regular files
-            return p.suffix[1:] if p.suffix else None
-        except Exception as e:
-            logger.debug(f"Failed to extract extension from URI {uri}: {e}")
-            return None
-
-    def _get_lsp_for_uri(self, uri: str) -> Optional[LSPConnection]:
-        """Get the appropriate LSP connection for a URI."""
-        ext = self._get_file_extension(uri)
+    
+    def _get_language_from_uri(self, uri: str) -> Optional[str]:
+        """Determine language from file URI."""
+        path = Path(uri)
+        ext = path.suffix.lstrip(".")
+        
         if not ext:
-            return None
-
-        # O(1) lookup using pre-computed map
-        ext_lower = ext.lower()
-        if ext_lower in self._extension_map:
-            server_id = self._extension_map[ext_lower]
-            return self.lsp_connections.get(server_id)
-
-        return None
-
-    def _format_location(self, location: Dict[str, Any]) -> str:
-        """Format a location for display."""
-        uri = location.get("uri", "")
-        range_info = location.get("range", {})
-        start = range_info.get("start", {})
-
-        # Extract filename from URI
+            ext = path.name  # Handle files like "Dockerfile"
+        
+        return self.extension_map.get(ext)
+    
+    async def _with_timeout(self, coro, operation_name: str):
+        """Execute a coroutine with timeout from config."""
         try:
-            parsed = urlparse(uri)
-            path = unquote(parsed.path)
-            filename = Path(path).name
-        except Exception:
-            filename = uri
-
-        line = start.get("line", 0) + 1  # LSP is 0-indexed
-        col = start.get("character", 0) + 1
-
-        return f"{filename}:{line}:{col}"
-
-    def _setup_handlers(self):
-        """Set up MCP tool handlers."""
-
+            return await asyncio.wait_for(coro, timeout=self.config.proxy.timeout)
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout ({self.config.proxy.timeout}s) in {operation_name}")
+            raise Exception(f"Operation timed out after {self.config.proxy.timeout} seconds")
+    
+    async def _get_language_server(self, uri: str) -> Optional[LanguageServer]:
+        """Get or create a language server for the given file."""
+        language = self._get_language_from_uri(uri)
+        if not language:
+            logger.warning(f"No language server configured for {uri}")
+            return None
+        
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        cache_key = (language, workspace)
+        
+        if cache_key not in self.language_servers:
+            try:
+                # Create MultiLSP config
+                config = MultilspyConfig.from_dict({
+                    "code_language": language,
+                })
+                
+                # Ensure PATH includes necessary directories
+                import os
+                current_path = os.environ.get('PATH', '')
+                if '/opt/homebrew/bin' not in current_path:
+                    os.environ['PATH'] = f"/opt/homebrew/bin:{current_path}"
+                
+                # Create language server
+                lsp = LanguageServer.create(
+                    config,
+                    self.multilspy_logger,
+                    workspace
+                )
+                
+                self.language_servers[cache_key] = lsp
+                logger.info(f"Created {language} language server for workspace {workspace}")
+                
+            except Exception as e:
+                logger.error(f"Failed to create {language} language server: {e}")
+                return None
+        
+        return self.language_servers[cache_key]
+    
+    def _uri_to_relative_path(self, uri: str, workspace: str) -> str:
+        """Convert file:// URI to relative path from workspace."""
+        path = self.workspace_manager._uri_to_path(uri)
+        if not path:
+            return uri
+        
+        try:
+            return str(Path(path).relative_to(workspace))
+        except ValueError:
+            # Not relative to workspace
+            return path
+    
+    def _format_location(self, location: Dict[str, Any]) -> str:
+        """Format a location dict for display."""
+        if 'relativePath' in location:
+            path = location['relativePath']
+        elif 'uri' in location:
+            path = self.workspace_manager._uri_to_path(location['uri']) or location['uri']
+        else:
+            path = "unknown"
+        
+        if 'range' in location:
+            start = location['range']['start']
+            line = start['line'] + 1
+            col = start['character'] + 1
+            return f"{path}:{line}:{col}"
+        
+        return path
+    
+    def _register_handlers(self) -> None:
+        """Register MCP handlers."""
+        
         @self.server.list_tools()
-        async def list_tools() -> List[types.Tool]:
+        async def list_tools() -> List[Tool]:
             """List available tools."""
             return [
-                types.Tool(
+                Tool(
                     name="goto_definition",
                     description="Navigate to the definition of a symbol",
                     inputSchema={
@@ -227,15 +237,12 @@ class MCPLSPServer:
                         "properties": {
                             "uri": {"type": "string", "description": "File URI"},
                             "line": {"type": "number", "description": "Line number (0-indexed)"},
-                            "character": {
-                                "type": "number",
-                                "description": "Character position (0-indexed)",
-                            },
+                            "character": {"type": "number", "description": "Character position (0-indexed)"},
                         },
                         "required": ["uri", "line", "character"],
                     },
                 ),
-                types.Tool(
+                Tool(
                     name="find_references",
                     description="Find all references to a symbol",
                     inputSchema={
@@ -243,10 +250,7 @@ class MCPLSPServer:
                         "properties": {
                             "uri": {"type": "string", "description": "File URI"},
                             "line": {"type": "number", "description": "Line number (0-indexed)"},
-                            "character": {
-                                "type": "number",
-                                "description": "Character position (0-indexed)",
-                            },
+                            "character": {"type": "number", "description": "Character position (0-indexed)"},
                             "include_declaration": {
                                 "type": "boolean",
                                 "description": "Include the declaration in results",
@@ -256,7 +260,7 @@ class MCPLSPServer:
                         "required": ["uri", "line", "character"],
                     },
                 ),
-                types.Tool(
+                Tool(
                     name="get_hover",
                     description="Get hover information (type info, docs) at a position",
                     inputSchema={
@@ -264,28 +268,12 @@ class MCPLSPServer:
                         "properties": {
                             "uri": {"type": "string", "description": "File URI"},
                             "line": {"type": "number", "description": "Line number (0-indexed)"},
-                            "character": {
-                                "type": "number",
-                                "description": "Character position (0-indexed)",
-                            },
+                            "character": {"type": "number", "description": "Character position (0-indexed)"},
                         },
                         "required": ["uri", "line", "character"],
                     },
                 ),
-                types.Tool(
-                    name="get_diagnostics",
-                    description="Get diagnostics (errors, warnings) for a file or workspace",
-                    inputSchema={
-                        "type": "object",
-                        "properties": {
-                            "uri": {
-                                "type": "string",
-                                "description": "File URI (optional, omit for all files)",
-                            }
-                        },
-                    },
-                ),
-                types.Tool(
+                Tool(
                     name="get_document_symbols",
                     description="Get symbols (functions, classes, etc.) in a document",
                     inputSchema={
@@ -294,672 +282,455 @@ class MCPLSPServer:
                         "required": ["uri"],
                     },
                 ),
-                types.Tool(
-                    name="format_document",
-                    description="Format an entire document",
+                Tool(
+                    name="get_completions",
+                    description="Get code completions at a position",
                     inputSchema={
                         "type": "object",
                         "properties": {
                             "uri": {"type": "string", "description": "File URI"},
-                            "tab_size": {"type": "number", "description": "Tab size", "default": 4},
-                            "insert_spaces": {
-                                "type": "boolean",
-                                "description": "Use spaces instead of tabs",
-                                "default": True,
-                            },
+                            "line": {"type": "number", "description": "Line number (0-indexed)"},
+                            "character": {"type": "number", "description": "Character position (0-indexed)"},
                         },
-                        "required": ["uri"],
+                        "required": ["uri", "line", "character"],
+                    },
+                ),
+                Tool(
+                    name="search_workspace_symbols",
+                    description="Search for symbols across the workspace",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search query"},
+                            "workspace": {"type": "string", "description": "Workspace path (optional)"},
+                        },
+                        "required": ["query"],
                     },
                 ),
             ]
-
+        
         @self.server.call_tool()
-        async def call_tool(name: str, arguments: Dict[str, Any]) -> List[types.TextContent]:
+        async def call_tool(name: str, arguments: Dict[str, Any]) -> List[TextContent]:
             """Handle tool calls."""
-
             if name == "goto_definition":
                 return await self._goto_definition(
-                    arguments["uri"], arguments["line"], arguments["character"]
+                    arguments["uri"],
+                    arguments["line"],
+                    arguments["character"]
                 )
-
             elif name == "find_references":
                 return await self._find_references(
                     arguments["uri"],
                     arguments["line"],
                     arguments["character"],
-                    arguments.get("include_declaration", True),
+                    arguments.get("include_declaration", True)
                 )
-
             elif name == "get_hover":
                 return await self._get_hover(
-                    arguments["uri"], arguments["line"], arguments["character"]
+                    arguments["uri"],
+                    arguments["line"],
+                    arguments["character"]
                 )
-
-            elif name == "get_diagnostics":
-                return await self._get_diagnostics(arguments.get("uri"))
-
             elif name == "get_document_symbols":
                 return await self._get_document_symbols(arguments["uri"])
-
-            elif name == "format_document":
-                return await self._format_document(
+            elif name == "get_completions":
+                return await self._get_completions(
                     arguments["uri"],
-                    arguments.get("tab_size", 4),
-                    arguments.get("insert_spaces", True),
+                    arguments["line"],
+                    arguments["character"]
                 )
-
+            elif name == "search_workspace_symbols":
+                return await self._search_workspace_symbols(
+                    arguments["query"],
+                    arguments.get("workspace")
+                )
             else:
-                return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
-
-    async def _goto_definition(
-        self, uri: str, line: int, character: int
-    ) -> List[types.TextContent]:
-        """Handle goto definition request."""
-        lsp = self._get_lsp_for_uri(uri)
-        if not lsp:
-            return [types.TextContent(type="text", text=f"No LSP server available for {uri}")]
-
-        try:
-            # First, notify LSP about the document if needed
-            await self._ensure_document_open(lsp, uri)
-
-            # Send the request
-            params = {
-                "textDocument": {"uri": uri},
-                "position": {"line": line, "character": character},
-            }
-
-            result = await lsp.request("textDocument/definition", params)
-
-            if not result:
-                return [types.TextContent(type="text", text="No definition found")]
-
-            # Handle different response formats
-            locations = []
-            if isinstance(result, dict):
-                locations = [result]
-            elif isinstance(result, list):
-                locations = result
-
-            if not locations:
-                return [types.TextContent(type="text", text="No definition found")]
-
-            # Format results
-            lines = ["Definition(s) found:"]
-            for loc in locations:
-                lines.append(f"  → {self._format_location(loc)}")
-
-            return [types.TextContent(type="text", text="\n".join(lines))]
-
-        except asyncio.TimeoutError as e:
-            logger.warning(f"Timeout in goto_definition for {uri}: {e}")
-            return [
-                types.TextContent(
-                    type="text", text="Request timed out. The LSP server may be busy."
-                )
-            ]
-        except Exception as e:
-            # Special handling for gopls "no views" error
-            if "no views" in str(e).lower():
-                logger.debug(f"gopls 'no views' error for definition at {uri}:{line}:{character}")
-                return [types.TextContent(type="text", text="No definition found")]
-            
-            logger.error(f"Unexpected error in goto_definition: {e}", exc_info=True)
-            return [
-                types.TextContent(
-                    type="text", text="An unexpected error occurred. Please check the logs."
-                )
-            ]
-
-    async def _find_references(
-        self, uri: str, line: int, character: int, include_declaration: bool
-    ) -> List[types.TextContent]:
-        """Handle find references request."""
-        lsp = self._get_lsp_for_uri(uri)
-        if not lsp:
-            return [types.TextContent(type="text", text=f"No LSP server available for {uri}")]
-
-        try:
-            await self._ensure_document_open(lsp, uri)
-
-            result = await lsp.request(
-                "textDocument/references",
-                {
-                    "textDocument": {"uri": uri},
-                    "position": {"line": line, "character": character},
-                    "context": {"includeDeclaration": include_declaration},
-                },
-            )
-
-            if not result:
-                return [types.TextContent(type="text", text="No references found")]
-
-            # Group by file
-            by_file: Dict[str, List[Dict]] = {}
-            for ref in result:
-                file_uri = ref.get("uri", "")
-                if file_uri not in by_file:
-                    by_file[file_uri] = []
-                by_file[file_uri].append(ref)
-
-            # Format results
-            lines = [f"Found {len(result)} reference(s) in {len(by_file)} file(s):"]
-
-            for file_uri, refs in by_file.items():
-                # Extract filename
-                try:
-                    parsed = urlparse(file_uri)
-                    path = unquote(parsed.path)
-                    filename = Path(path).name
-                except Exception:
-                    filename = file_uri
-
-                lines.append(f"\n{filename}:")
-                for ref in refs:
-                    range_info = ref.get("range", {})
-                    start = range_info.get("start", {})
-                    line_no = start.get("line", 0) + 1
-                    col = start.get("character", 0) + 1
-                    lines.append(f"  Line {line_no}, Col {col}")
-
-            return [types.TextContent(type="text", text="\n".join(lines))]
-
-        except Exception as e:
-            # Special handling for gopls "no views" error
-            if "no views" in str(e).lower():
-                logger.debug(f"gopls 'no views' error for references at {uri}:{line}:{character}")
-                return [types.TextContent(type="text", text="No references found")]
-            
-            logger.error(f"Error in find_references: {e}")
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
-
-    async def _get_hover(self, uri: str, line: int, character: int) -> List[types.TextContent]:
-        """Handle hover request."""
-        lsp = self._get_lsp_for_uri(uri)
-        if not lsp:
-            return [types.TextContent(type="text", text=f"No LSP server available for {uri}")]
-
-        try:
-            await self._ensure_document_open(lsp, uri)
-
-            result = await lsp.request(
-                "textDocument/hover",
-                {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}},
-            )
-
-            if not result or not result.get("contents"):
-                return [types.TextContent(type="text", text="No hover information available")]
-
-            contents = result["contents"]
-
-            # Handle different content formats
-            text = ""
-            if isinstance(contents, str):
-                text = contents
-            elif isinstance(contents, dict):
-                if "value" in contents:
-                    text = contents["value"]
-                elif "kind" in contents and contents["kind"] == "markdown":
-                    text = contents.get("value", "")
-                else:
-                    text = str(contents)
-            elif isinstance(contents, list):
-                # MarkedString[]
-                parts = []
-                for item in contents:
-                    if isinstance(item, str):
-                        parts.append(item)
-                    elif isinstance(item, dict) and "value" in item:
-                        parts.append(item["value"])
-                text = "\n\n".join(parts)
-
-            return [types.TextContent(type="text", text=text or "No hover information available")]
-
-        except Exception as e:
-            # Special handling for gopls "no views" error
-            if "no views" in str(e).lower():
-                logger.debug(f"gopls 'no views' error for hover at {uri}:{line}:{character}")
-                return [types.TextContent(type="text", text="No hover information available")]
-            
-            logger.error(f"Error in get_hover: {e}")
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
-
-    async def _get_diagnostics(self, uri: Optional[str] = None) -> List[types.TextContent]:
-        """Get diagnostics for a file or all files."""
-        all_diagnostics = []
-
-        for server_id, lsp in self.lsp_connections.items():
-            if not lsp.is_alive:
-                continue
-
-            diagnostics = lsp.get_diagnostics(uri)
-
-            for file_uri, diags in diagnostics.items():
-                for diag in diags:
-                    all_diagnostics.append(
-                        {"server": server_id, "uri": file_uri, "diagnostic": diag}
-                    )
-
-        if not all_diagnostics:
-            return [types.TextContent(type="text", text="No diagnostics found")]
-
-        # Group by severity
-        errors = []
-        warnings = []
-        info = []
-        hints = []
-
-        for item in all_diagnostics:
-            diag = item["diagnostic"]
-            severity = diag.get("severity", 3)  # Default to Information
-
-            if severity == 1:
-                errors.append(item)
-            elif severity == 2:
-                warnings.append(item)
-            elif severity == 3:
-                info.append(item)
-            else:
-                hints.append(item)
-
-        # Format output
-        lines = []
-
-        if errors:
-            lines.append(f"Errors ({len(errors)}):")
-            for item in errors:
-                lines.append(self._format_diagnostic(item))
-
-        if warnings:
-            if lines:
-                lines.append("")
-            lines.append(f"Warnings ({len(warnings)}):")
-            for item in warnings:
-                lines.append(self._format_diagnostic(item))
-
-        if info:
-            if lines:
-                lines.append("")
-            lines.append(f"Information ({len(info)}):")
-            for item in info:
-                lines.append(self._format_diagnostic(item))
-
-        return [
-            types.TextContent(
-                type="text", text="\n".join(lines) if lines else "No diagnostics found"
-            )
-        ]
-
-    def _format_diagnostic(self, item: Dict[str, Any]) -> str:
-        """Format a diagnostic for display."""
-        diag = item["diagnostic"]
-        uri = item["uri"]
-
-        # Extract filename
-        try:
-            parsed = urlparse(uri)
-            path = unquote(parsed.path)
-            filename = Path(path).name
-        except Exception:
-            filename = uri
-
-        range_info = diag.get("range", {})
-        start = range_info.get("start", {})
-        line = start.get("line", 0) + 1
-        col = start.get("character", 0) + 1
-
-        message = diag.get("message", "No message")
-        source = diag.get("source", item["server"])
-
-        return f"  {filename}:{line}:{col} - {message} [{source}]"
-
-    async def _get_document_symbols(self, uri: str) -> List[types.TextContent]:
-        """Get document symbols."""
-        lsp = self._get_lsp_for_uri(uri)
-        if not lsp:
-            return [types.TextContent(type="text", text=f"No LSP server available for {uri}")]
-
-        try:
-            await self._ensure_document_open(lsp, uri)
-
-            result = await lsp.request(
-                "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
-            )
-
-            if not result:
-                return [types.TextContent(type="text", text="No symbols found")]
-
-            # Format symbols
-            lines = ["Document symbols:"]
-            self._format_symbols(result, lines, 0)
-
-            return [types.TextContent(type="text", text="\n".join(lines))]
-
-        except Exception as e:
-            logger.error(f"Error in get_document_symbols: {e}")
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
-
-    def _format_symbols(self, symbols: List[Dict], lines: List[str], indent: int):
-        """Recursively format symbols."""
-        for symbol in symbols:
-            name = symbol.get("name", "Unknown")
-            kind = self._get_symbol_kind_name(symbol.get("kind", 0))
-
-            # Add indentation
-            prefix = "  " * indent
-            lines.append(f"{prefix}• {name} ({kind})")
-
-            # Handle children if present
-            children = symbol.get("children", [])
-            if children:
-                self._format_symbols(children, lines, indent + 1)
-
-    def _get_symbol_kind_name(self, kind: int) -> str:
-        """Convert symbol kind number to name."""
-        kinds = {
-            1: "File",
-            2: "Module",
-            3: "Namespace",
-            4: "Package",
-            5: "Class",
-            6: "Method",
-            7: "Property",
-            8: "Field",
-            9: "Constructor",
-            10: "Enum",
-            11: "Interface",
-            12: "Function",
-            13: "Variable",
-            14: "Constant",
-            15: "String",
-            16: "Number",
-            17: "Boolean",
-            18: "Array",
-            19: "Object",
-            20: "Key",
-            21: "Null",
-            22: "EnumMember",
-            23: "Struct",
-            24: "Event",
-            25: "Operator",
-            26: "TypeParameter",
-        }
-        return kinds.get(kind, "Unknown")
-
-    async def _format_document(
-        self, uri: str, tab_size: int, insert_spaces: bool
-    ) -> List[types.TextContent]:
-        """Format a document."""
-        lsp = self._get_lsp_for_uri(uri)
-        if not lsp:
-            return [types.TextContent(type="text", text=f"No LSP server available for {uri}")]
-
-        try:
-            await self._ensure_document_open(lsp, uri)
-
-            result = await lsp.request(
-                "textDocument/formatting",
-                {
-                    "textDocument": {"uri": uri},
-                    "options": {"tabSize": tab_size, "insertSpaces": insert_spaces},
-                },
-            )
-
-            if not result:
-                return [types.TextContent(type="text", text="No formatting changes needed")]
-
-            # Note: In a real implementation, we would apply the edits
-            # For now, just report that formatting is available
-            return [
-                types.TextContent(
-                    type="text", text=f"Document formatted ({len(result)} edit(s) available)"
-                )
-            ]
-
-        except Exception as e:
-            logger.error(f"Error in format_document: {e}")
-            return [types.TextContent(type="text", text=f"Error: {str(e)}")]
-
-    async def _ensure_document_open(self, lsp: LSPConnection, uri: str):
-        """Ensure document is open in LSP server."""
-        lsp_name = lsp.config.name
-        
-        # Initialize version tracking if needed
-        if lsp_name not in self._document_versions:
-            self._document_versions[lsp_name] = {}
-        
-        # Check if already open
-        if uri in self._document_versions[lsp_name]:
-            # Check if file has changed on disk
-            await self._check_and_update_document(lsp, uri)
-            return
-        
-        # Read the file content
-        try:
-            parsed = urlparse(uri)
-            file_path = Path(unquote(parsed.path))
-            
-            if not await aio_path_exists(file_path):
-                logger.warning(f"File not found: {file_path}")
-                return
-            
-            async with aiofiles.open(file_path, 'r') as f:
-                content = await f.read()
-            self._document_content[uri] = content
-            
-            # Send textDocument/didOpen notification
-            version = 1
-            self._document_versions[lsp_name][uri] = version
-            
-            params = {
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": self._get_language_id(uri),
-                    "version": version,
-                    "text": content
-                }
-            }
-            logger.info(f"Opening document {uri} in {lsp_name} with languageId={params['textDocument']['languageId']}")
-            await lsp.notify("textDocument/didOpen", params)
-            
-            # Give LSP time to process the document
-            await asyncio.sleep(0.1)
-            
-            logger.info(f"Successfully opened document {uri} in {lsp_name}")
-            
-        except Exception as e:
-            logger.error(f"Failed to open document {uri}: {e}")
+                return [TextContent(
+                    type="text",
+                    text=f"Unknown tool: {name}"
+                )]
     
-    async def _check_and_update_document(self, lsp: LSPConnection, uri: str):
-        """Check if document has changed on disk and update if needed."""
+    async def _goto_definition(self, uri: str, line: int, character: int) -> List[TextContent]:
+        """Navigate to the definition of a symbol."""
+        lsp = await self._get_language_server(uri)
+        if not lsp:
+            return [TextContent(
+                type="text",
+                text="No language server available for this file type"
+            )]
+        
+        language = self._get_language_from_uri(uri)
+        if not language:
+            return [TextContent(type="text", text="Could not determine file language")]
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        relative_path = self._uri_to_relative_path(uri, workspace)
+        
         try:
-            parsed = urlparse(uri)
-            file_path = Path(unquote(parsed.path))
-            
-            if not await aio_path_exists(file_path):
-                # File was deleted, close it
-                await self._close_document(lsp, uri)
-                return
-            
-            async with aiofiles.open(file_path, 'r') as f:
-                content = await f.read()
-            
-            # Check if content has changed
-            if uri in self._document_content and self._document_content[uri] != content:
-                await self._update_document(lsp, uri, content)
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_definition(relative_path, line, character),
+                    "goto_definition"
+                )
+                
+                if not result:
+                    return [TextContent(type="text", text="No definition found")]
+                
+                if isinstance(result, list):
+                    locations = [self._format_location(loc) for loc in result]
+                    text = "Definition(s) found:\n" + "\n".join(f"  → {loc}" for loc in locations)
+                else:
+                    text = f"Definition found: {result}"
+                
+                return [TextContent(type="text", text=text)]
                 
         except Exception as e:
-            logger.error(f"Failed to check document {uri}: {e}")
+            logger.error(f"Error in goto_definition: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
     
-    async def _update_document(self, lsp: LSPConnection, uri: str, new_content: str):
-        """Update document content in LSP server."""
-        lsp_name = lsp.config.name
+    async def _find_references(
+        self, 
+        uri: str, 
+        line: int, 
+        character: int,
+        include_declaration: bool = True
+    ) -> List[TextContent]:
+        """Find all references to a symbol."""
+        lsp = await self._get_language_server(uri)
+        if not lsp:
+            return [TextContent(
+                type="text",
+                text="No language server available for this file type"
+            )]
         
-        if lsp_name not in self._document_versions or uri not in self._document_versions[lsp_name]:
-            # Document not open, open it instead
-            await self._ensure_document_open(lsp, uri)
-            return
+        language = self._get_language_from_uri(uri)
+        if not language:
+            return [TextContent(type="text", text="Could not determine file language")]
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        relative_path = self._uri_to_relative_path(uri, workspace)
         
-        # Increment version
-        self._document_versions[lsp_name][uri] += 1
-        version = self._document_versions[lsp_name][uri]
-        
-        # Store new content
-        old_content = self._document_content.get(uri, "")
-        self._document_content[uri] = new_content
-        
-        # Send textDocument/didChange notification
-        params = {
-            "textDocument": {
-                "uri": uri,
-                "version": version
-            },
-            "contentChanges": [{
-                "text": new_content
-            }]
-        }
-        
-        logger.info(f"Updating document {uri} in {lsp_name} to version {version}")
-        await lsp.notify("textDocument/didChange", params)
+        try:
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_references(relative_path, line, character),
+                    "find_references"
+                )
+                
+                if not result:
+                    return [TextContent(type="text", text="No references found")]
+                
+                # Group by file
+                files: Dict[str, List[Dict]] = {}
+                for ref in result:
+                    file_path = ref.get('relativePath', self._format_location(ref))
+                    if file_path not in files:
+                        files[file_path] = []
+                    files[file_path].append(ref)
+                
+                text_parts = [f"Found {len(result)} reference(s) in {len(files)} file(s):\n"]
+                
+                for file_path, refs in sorted(files.items()):
+                    text_parts.append(f"\n{file_path}:")
+                    for ref in refs:
+                        if 'range' in ref:
+                            start = ref['range']['start']
+                            line = start['line'] + 1
+                            col = start['character'] + 1
+                            text_parts.append(f"  Line {line}, Col {col}")
+                
+                return [TextContent(type="text", text="".join(text_parts))]
+                
+        except Exception as e:
+            logger.error(f"Error in find_references: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
     
-    async def _close_document(self, lsp: LSPConnection, uri: str):
-        """Close document in LSP server."""
-        lsp_name = lsp.config.name
+    async def _get_hover(self, uri: str, line: int, character: int) -> List[TextContent]:
+        """Get hover information at a position."""
+        lsp = await self._get_language_server(uri)
+        if not lsp:
+            return [TextContent(
+                type="text",
+                text="No language server available for this file type"
+            )]
         
-        if lsp_name not in self._document_versions or uri not in self._document_versions[lsp_name]:
-            return
+        language = self._get_language_from_uri(uri)
+        if not language:
+            return [TextContent(type="text", text="Could not determine file language")]
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        relative_path = self._uri_to_relative_path(uri, workspace)
         
-        # Send textDocument/didClose notification
-        params = {
-            "textDocument": {
-                "uri": uri
-            }
-        }
+        try:
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_hover(relative_path, line, character),
+                    "get_hover"
+                )
+                
+                if not result:
+                    return [TextContent(type="text", text="No hover information available")]
+                
+                # Extract content from hover result
+                if isinstance(result, dict) and 'contents' in result:
+                    contents = result['contents']
+                    if isinstance(contents, dict):
+                        if 'value' in contents:
+                            text = contents['value']
+                        elif 'kind' in contents and contents['kind'] == 'markdown':
+                            text = contents.get('value', str(contents))
+                        else:
+                            text = str(contents)
+                    else:
+                        text = str(contents)
+                else:
+                    text = str(result)
+                
+                return [TextContent(type="text", text=text)]
+                
+        except Exception as e:
+            logger.error(f"Error in get_hover: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
+    
+    async def _get_document_symbols(self, uri: str) -> List[TextContent]:
+        """Get symbols in a document."""
+        logger.debug(f"Getting document symbols for: {uri}")
         
-        logger.info(f"Closing document {uri} in {lsp_name}")
-        await lsp.notify("textDocument/didClose", params)
+        lsp = await self._get_language_server(uri)
+        if not lsp:
+            logger.warning(f"No language server available for {uri}")
+            return [TextContent(
+                type="text",
+                text="No language server available for this file type"
+            )]
         
-        # Clean up tracking
-        del self._document_versions[lsp_name][uri]
+        language = self._get_language_from_uri(uri)
+        if not language:
+            logger.warning(f"Could not determine language for {uri}")
+            return [TextContent(type="text", text="Could not determine file language")]
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        relative_path = self._uri_to_relative_path(uri, workspace)
         
-        # Clean up content if no LSP has it open
-        still_open = False
-        for versions in self._document_versions.values():
-            if uri in versions:
-                still_open = True
+        logger.debug(f"Requesting document symbols for {relative_path} in workspace {workspace}")
+        
+        try:
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_document_symbols(relative_path),
+                    "get_document_symbols"
+                )
+                
+                logger.debug(f"Document symbols request completed, result type: {type(result)}")
+                
+                if not result:
+                    logger.debug("No symbols returned from LSP")
+                    return [TextContent(type="text", text="No symbols found")]
+                
+                # MultiLSP returns a tuple: (symbols_list, error)
+                # Extract the symbols list from the tuple
+                symbols = result
+                if isinstance(result, tuple) and len(result) > 0:
+                    symbols = result[0]
+                    logger.debug(f"Extracted {len(symbols) if symbols else 0} symbols from tuple")
+                
+                if not symbols:
+                    logger.debug("No symbols in extracted result")
+                    return [TextContent(type="text", text="No symbols found")]
+                
+                # Format symbols
+                def format_symbol(symbol: Dict, indent: int = 0) -> List[str]:
+                    lines = []
+                    prefix = "  " * indent + "• "
+                    
+                    # Handle both dict-like and object-like symbols
+                    if isinstance(symbol, dict):
+                        name = symbol.get('name', 'unknown')
+                        kind = symbol.get('kind', '')
+                    else:
+                        # Try to access as attributes if not a dict
+                        name = getattr(symbol, 'name', 'unknown')
+                        kind = getattr(symbol, 'kind', '')
+                    
+                    lines.append(f"{prefix}{name} ({kind})")
+                    
+                    # Handle nested symbols
+                    children = None
+                    if isinstance(symbol, dict) and 'children' in symbol:
+                        children = symbol['children']
+                    elif hasattr(symbol, 'children'):
+                        children = getattr(symbol, 'children', None)
+                    
+                    if children:
+                        for child in children:
+                            lines.extend(format_symbol(child, indent + 1))
+                    
+                    return lines
+                
+                text_parts = ["Document symbols:\n"]
+                for symbol in symbols:
+                    text_parts.extend(format_symbol(symbol))
+                
+                return [TextContent(type="text", text="\n".join(text_parts))]
+                
+        except Exception as e:
+            logger.error(f"Error in get_document_symbols: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
+    
+    async def _get_completions(self, uri: str, line: int, character: int) -> List[TextContent]:
+        """Get code completions at a position."""
+        lsp = await self._get_language_server(uri)
+        if not lsp:
+            return [TextContent(
+                type="text",
+                text="No language server available for this file type"
+            )]
+        
+        language = self._get_language_from_uri(uri)
+        if not language:
+            return [TextContent(type="text", text="Could not determine file language")]
+        workspace = self.workspace_manager.find_workspace(uri, language)
+        relative_path = self._uri_to_relative_path(uri, workspace)
+        
+        try:
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_completions(relative_path, line, character),
+                    "get_completions"
+                )
+                
+                if not result:
+                    return [TextContent(type="text", text="No completions available")]
+                
+                # Format completions
+                text_parts = ["Available completions:\n"]
+                
+                # Handle different completion result formats
+                items = result.get('items', []) if isinstance(result, dict) else result
+                
+                for item in items[:20]:  # Limit to first 20 completions
+                    if isinstance(item, dict):
+                        label = item.get('label', 'unknown')
+                        kind = item.get('kind', '')
+                        detail = item.get('detail', '')
+                        
+                        completion_text = f"• {label}"
+                        if kind:
+                            completion_text += f" ({kind})"
+                        if detail:
+                            completion_text += f" - {detail}"
+                        
+                        text_parts.append(completion_text)
+                    else:
+                        text_parts.append(f"• {item}")
+                
+                if len(items) > 20:
+                    text_parts.append(f"\n... and {len(items) - 20} more")
+                
+                return [TextContent(type="text", text="\n".join(text_parts))]
+                
+        except Exception as e:
+            logger.error(f"Error in get_completions: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
+    
+    async def _search_workspace_symbols(self, query: str, workspace: Optional[str] = None) -> List[TextContent]:
+        """Search for symbols across the workspace."""
+        # If no workspace specified, try to use the first available one
+        if not workspace and self.language_servers:
+            # Get workspace from first language server
+            workspace = list(self.language_servers.keys())[0][1]
+        
+        if not workspace:
+            return [TextContent(
+                type="text",
+                text="No workspace available. Please open a file first."
+            )]
+        
+        # Try to find a language server for this workspace
+        lsp = None
+        for (lang, ws), server in self.language_servers.items():
+            if ws == workspace:
+                lsp = server
                 break
         
-        if not still_open and uri in self._document_content:
-            del self._document_content[uri]
+        if not lsp:
+            # Create a language server for the workspace
+            # Try to detect language from files in workspace
+            for ext, lang in self.extension_map.items():
+                if any(Path(workspace).rglob(f"*.{ext}")):
+                    try:
+                        config = MultilspyConfig.from_dict({"code_language": lang})
+                        lsp = LanguageServer.create(config, self.multilspy_logger, workspace)
+                        self.language_servers[(lang, workspace)] = lsp
+                        break
+                    except Exception:
+                        continue
+        
+        if not lsp:
+            return [TextContent(
+                type="text",
+                text="Could not create language server for workspace"
+            )]
+        
+        try:
+            async with lsp.start_server():
+                result = await self._with_timeout(
+                    lsp.request_workspace_symbol(query),
+                    "search_workspace_symbols"
+                )
+                
+                if not result:
+                    return [TextContent(type="text", text=f"No symbols found matching '{query}'")]
+                
+                # Format results
+                text_parts = [f"Found {len(result)} symbol(s) matching '{query}':\n"]
+                
+                # Group by file
+                by_file: Dict[str, List[Dict]] = {}
+                for symbol in result:
+                    if isinstance(symbol, dict):
+                        location = symbol.get('location', {})
+                        uri = location.get('uri', 'unknown')
+                        file_path = self.workspace_manager._uri_to_path(uri) or uri
+                        
+                        if file_path not in by_file:
+                            by_file[file_path] = []
+                        by_file[file_path].append(symbol)
+                
+                for file_path, symbols in sorted(by_file.items()):
+                    text_parts.append(f"\n{file_path}:")
+                    for symbol in symbols:
+                        name = symbol.get('name', 'unknown')
+                        kind = symbol.get('kind', '')
+                        location = symbol.get('location', {})
+                        range_info = location.get('range', {})
+                        
+                        if range_info:
+                            start = range_info.get('start', {})
+                            line = start.get('line', 0) + 1
+                            col = start.get('character', 0) + 1
+                            text_parts.append(f"  • {name} ({kind}) - Line {line}, Col {col}")
+                        else:
+                            text_parts.append(f"  • {name} ({kind})")
+                
+                return [TextContent(type="text", text="\n".join(text_parts))]
+                
+        except Exception as e:
+            logger.error(f"Error in search_workspace_symbols: {e}")
+            return [TextContent(type="text", text=f"Error: {str(e)}")]
     
-    def _get_language_id(self, uri: str) -> str:
-        """Get language ID from file extension."""
-        ext = self._get_file_extension(uri)
-        if not ext:
-            return "text"
-        
-        # Common language ID mappings
-        language_ids = {
-            "py": "python",
-            "python": "python",
-            "js": "javascript",
-            "javascript": "javascript",
-            "ts": "typescript",
-            "typescript": "typescript",
-            "tsx": "typescriptreact",
-            "jsx": "javascriptreact",
-            "go": "go",
-            "rs": "rust",
-            "rust": "rust",
-            "java": "java",
-            "cpp": "cpp",
-            "c": "c",
-            "cs": "csharp",
-            "rb": "ruby",
-            "php": "php",
-            "swift": "swift",
-            "kt": "kotlin",
-            "r": "r",
-            "m": "objective-c",
-            "mm": "objective-cpp",
-            "scala": "scala",
-            "dart": "dart",
-            "lua": "lua",
-            "perl": "perl",
-            "sh": "shellscript",
-            "bash": "shellscript",
-            "zsh": "shellscript",
-            "fish": "shellscript",
-            "ps1": "powershell",
-            "yaml": "yaml",
-            "yml": "yaml",
-            "json": "json",
-            "xml": "xml",
-            "html": "html",
-            "htm": "html",
-            "css": "css",
-            "scss": "scss",
-            "sass": "sass",
-            "less": "less",
-            "md": "markdown",
-            "markdown": "markdown",
-            "tex": "latex",
-            "rst": "restructuredtext",
-            "sql": "sql",
-            "graphql": "graphql",
-            "vim": "vim",
-            "dockerfile": "dockerfile",
-            "makefile": "makefile",
-            "cmake": "cmake",
-            "ini": "ini",
-            "toml": "toml",
-            "properties": "properties",
-            "gradle": "gradle",
-            "maven": "xml",
-        }
-        
-        return language_ids.get(ext.lower(), ext.lower())
-
-    async def start(self):
-        """Start all LSP connections."""
-        # Start LSP servers using the connection pool
-        for server_id, server_config in self.config.lsp_servers.items():
-            try:
-                lsp_config = self.config.get_lsp_config(server_id)
-                if not lsp_config:
-                    continue
-
-                # Get connection from pool (it will create if needed)
-                connection = await self.connection_pool.get_connection(server_id, lsp_config)
-                self.lsp_connections[server_id] = connection
-
-                logger.info(f"Started LSP server: {server_id}")
-
-            except Exception as e:
-                logger.error(f"Failed to start LSP {server_id}: {e}")
-                # Continue with other servers
-
-    async def run(self):
+    async def run(self) -> None:
         """Run the MCP server."""
-        await self.start()
-
-        # Run MCP server
-        async with self.server.run_stdio():
-            # Keep running until interrupted
-            await asyncio.Event().wait()
-
-    async def shutdown(self):
-        """Shutdown all LSP connections."""
-        # Close all open documents first
-        close_tasks = []
-        for lsp_name, versions in self._document_versions.items():
-            if lsp_name in self.lsp_connections:
-                lsp = self.lsp_connections[lsp_name]
-                for uri in list(versions.keys()):  # Use list() to avoid modification during iteration
-                    close_tasks.append(self._close_document(lsp, uri))
+        logger.info("MCP-LSP Proxy (MultiLSP) started")
         
-        if close_tasks:
-            await asyncio.gather(*close_tasks, return_exceptions=True)
-        
-        # Shutdown the connection pool (will handle all connections)
-        await self.connection_pool.shutdown()
+        # The server will handle the communication
+        try:
+            async with stdio_server() as (read_stream, write_stream):
+                # Create initialization options
+                init_options = self.server.create_initialization_options()
+                # Run the server
+                await self.server.run(read_stream, write_stream, init_options)
+        finally:
+            # Cleanup language servers
+            for lsp in self.language_servers.values():
+                try:
+                    # MultiLSP should handle cleanup
+                    pass
+                except Exception as e:
+                    logger.error(f"Error cleaning up language server: {e}")

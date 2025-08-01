@@ -1,163 +1,72 @@
-"""Tests for configuration management."""
+"""Unit tests for configuration handling."""
 
 import pytest
-import tempfile
 from pathlib import Path
+from unittest.mock import patch, MagicMock
+import tomllib
 
-from mcp_lsp_proxy.config import ProxyConfig, LSPServerConfig, create_default_config
-
-
-class TestLSPServerConfig:
-    """Test LSPServerConfig validation."""
-
-    def test_valid_config(self):
-        """Test creating a valid LSP server config."""
-        config = LSPServerConfig(
-            name="Test LSP", command=["test-lsp", "--stdio"], languages=["test", "tst"]
-        )
-
-        assert config.name == "Test LSP"
-        assert config.command == ["test-lsp", "--stdio"]
-        assert config.languages == ["test", "tst"]
-        assert config.workspace_folders is None
-
-    def test_empty_command_validation(self):
-        """Test that empty command is rejected."""
-        with pytest.raises(ValueError, match="Command must not be empty"):
-            LSPServerConfig(name="Test LSP", command=[], languages=["test"])
-
-    def test_empty_languages_validation(self):
-        """Test that empty languages list is rejected."""
-        with pytest.raises(ValueError, match="At least one language must be specified"):
-            LSPServerConfig(name="Test LSP", command=["test-lsp"], languages=[])
+from mcp_lsp_proxy.config import Config, ProxyConfig, LSPServerConfig
 
 
-class TestProxyConfig:
-    """Test ProxyConfig class."""
+def mock_toml_file(content: str):
+    """Create a mock file object for TOML content."""
+    mock_file = MagicMock()
+    mock_file.read.return_value = content.encode('utf-8')
+    mock_file.__enter__ = MagicMock(return_value=mock_file)
+    mock_file.__exit__ = MagicMock(return_value=None)
+    return mock_file
 
+
+class TestConfig:
+    """Test configuration loading."""
+    
     def test_from_toml(self):
-        """Test loading configuration from TOML."""
-        toml_content = """
-[proxy]
-log_level = "DEBUG"
-timeout = 60.0
-auto_restart = false
-
-[lsp.python]
-name = "Python LSP"
-command = ["pylsp", "--stdio"]
-languages = ["python", "py"]
-
-[lsp.typescript]
-name = "TypeScript LSP"
-command = ["typescript-language-server", "--stdio"]
-languages = ["typescript", "javascript", "ts", "js"]
-"""
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
-            f.write(toml_content)
-            f.flush()
-
-            config = ProxyConfig.from_toml(Path(f.name))
-
-        # Check global settings
-        assert config.log_level == "DEBUG"
-        assert config.timeout == 60.0
-        assert config.auto_restart is False
-
-        # Check LSP servers
-        assert len(config.lsp_servers) == 2
-        assert "python" in config.lsp_servers
-        assert "typescript" in config.lsp_servers
-
-        # Check Python LSP
-        python_lsp = config.lsp_servers["python"]
-        assert python_lsp.name == "Python LSP"
-        assert python_lsp.command == ["pylsp", "--stdio"]
-        assert python_lsp.languages == ["python", "py"]
-
-    def test_get_lsp_config(self):
-        """Test getting LSP configuration."""
-        config = ProxyConfig(
-            lsp_servers={
-                "python": LSPServerConfig(
-                    name="Python LSP", command=["pylsp"], languages=["python", "py"]
-                )
-            }
-        )
-
-        # Existing server
-        lsp_config = config.get_lsp_config("python")
-        assert lsp_config is not None
-        assert lsp_config.name == "Python LSP"
-        assert lsp_config.command == ["pylsp"]
-
-        # Non-existing server
-        assert config.get_lsp_config("nonexistent") is None
-
-    def test_get_language_map(self):
-        """Test building language map."""
-        config = ProxyConfig(
-            lsp_servers={
-                "python": LSPServerConfig(
-                    name="Python LSP", command=["pylsp"], languages=["python", "py"]
-                ),
-                "typescript": LSPServerConfig(
-                    name="TypeScript LSP",
-                    command=["tsls"],
-                    languages=["typescript", "ts", "javascript", "js"],
-                ),
-            }
-        )
-
-        language_map = config.get_language_map()
-
-        assert language_map["python"] == "python"
-        assert language_map["py"] == "python"
-        assert language_map["typescript"] == "typescript"
-        assert language_map["ts"] == "typescript"
-        assert language_map["javascript"] == "typescript"
-        assert language_map["js"] == "typescript"
-
-    def test_language_map_conflict_warning(self, caplog):
-        """Test warning when multiple servers handle same language."""
-        config = ProxyConfig(
-            lsp_servers={
-                "server1": LSPServerConfig(
-                    name="Server 1", command=["server1"], languages=["python"]
-                ),
-                "server2": LSPServerConfig(
-                    name="Server 2",
-                    command=["server2"],
-                    languages=["python"],  # Conflict!
-                ),
-            }
-        )
-
-        language_map = config.get_language_map()
-
-        # Should use the last one
-        assert language_map["python"] == "server2"
-
-        # Should have logged a warning
-        assert "handled by multiple servers" in caplog.text
-
-    def test_create_default_config(self):
-        """Test creating default configuration."""
-        content = create_default_config()
-
-        # Check it contains expected sections
-        assert "[proxy]" in content
-        assert "[lsp.python]" in content
-        assert "[lsp.typescript]" in content
-        assert "[lsp.rust]" in content
-        assert "[lsp.go]" in content
-
-        # Check it's valid TOML
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
-            f.write(content)
-            f.flush()
-
-            # Should parse without errors
-            config = ProxyConfig.from_toml(Path(f.name))
-            assert len(config.lsp_servers) >= 4
+        """Test loading configuration from TOML file."""
+        config = Config.from_toml(Path("tests/test_config.toml"))
+        
+        assert config.proxy.log_level == "DEBUG"
+        assert config.proxy.timeout == 10.0
+        
+        # Check language servers
+        assert "python" in config.lsp
+        assert config.lsp["python"].name == "Python LSP"
+        assert config.lsp["python"].languages == ["python", "py"]
+    
+    def test_default_proxy_config(self):
+        """Test default proxy configuration."""
+        proxy = ProxyConfig()
+        assert proxy.log_level == "INFO"
+        assert proxy.timeout == 30.0
+    
+    def test_from_toml_file_not_found(self):
+        """Test loading config from non-existent file."""
+        with pytest.raises(FileNotFoundError):
+            Config.from_toml(Path("/nonexistent/path/config.toml"))
+    
+    def test_from_toml_invalid_toml(self):
+        """Test loading invalid TOML file."""
+        invalid_toml = "this is not valid toml syntax {"
+        
+        with patch("builtins.open", return_value=mock_toml_file(invalid_toml)):
+            with pytest.raises(tomllib.TOMLDecodeError):
+                Config.from_toml(Path("invalid.toml"))
+    
+    def test_from_toml_empty_file(self):
+        """Test loading empty TOML file."""
+        with patch("builtins.open", return_value=mock_toml_file("")):
+            # Should work with all defaults
+            config = Config.from_toml(Path("empty.toml"))
+            assert config.proxy.log_level == "INFO"  # default
+            assert config.proxy.timeout == 30.0  # default
+            assert config.lsp == {}
+    
+    def test_lsp_server_config_validation(self):
+        """Test LSPServerConfig validation."""
+        # Valid config
+        lsp = LSPServerConfig(name="Python LSP", languages=["python", "py"])
+        assert lsp.name == "Python LSP"
+        assert lsp.languages == ["python", "py"]
+        
+        # Single language
+        lsp = LSPServerConfig(name="Go LSP", languages=["go"])
+        assert lsp.languages == ["go"]

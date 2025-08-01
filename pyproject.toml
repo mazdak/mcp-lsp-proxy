@@ -1,6 +1,6 @@
 [project]
 name = "mcp-lsp-proxy"
-version = "0.1.0"
+version = "0.1.2"
 description = "MCP server that proxies multiple LSP servers"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,7 +19,7 @@ dependencies = [
     "mcp>=1.0.0",
     "aiofiles>=24.0.0",
     "pydantic>=2.0.0",
-    "rich>=13.0.0",
+    "multilspy>=0.0.15",
 ]
 
 [project.optional-dependencies]
