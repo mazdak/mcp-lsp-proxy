@@ -1,0 +1,65 @@
+# MCP-LSP Proxy Configuration Example
+
+# Global proxy settings
+[proxy]
+log_level = "INFO"  # DEBUG, INFO, WARNING, ERROR
+timeout = 30.0      # Default timeout for LSP requests in seconds
+auto_restart = true # Automatically restart crashed LSP servers
+max_restart_attempts = 3
+
+# Python Language Server
+[lsp.python]
+name = "Python LSP"
+command = ["pylsp", "--stdio"]
+languages = ["python", "py"]
+# Optional: specify workspace folders
+# workspace_folders = ["/path/to/python/project"]
+
+# Optional: initialization options specific to pylsp
+# initialization_options = { "pylsp": { "plugins": { "pycodestyle": { "enabled": false } } } }
+
+# TypeScript/JavaScript Language Server
+[lsp.typescript]
+name = "TypeScript LSP"
+command = ["typescript-language-server", "--stdio"]
+languages = ["typescript", "javascript", "ts", "js", "tsx", "jsx"]
+
+# Rust Analyzer
+[lsp.rust]
+name = "Rust Analyzer"
+command = ["rust-analyzer"]
+languages = ["rust", "rs"]
+
+# Go Language Server
+[lsp.go]
+name = "gopls"
+command = ["gopls", "serve"]
+languages = ["go"]
+
+# C/C++ Language Server (clangd)
+[lsp.cpp]
+name = "clangd"
+command = ["clangd", "--background-index"]
+languages = ["c", "cpp", "cc", "cxx", "h", "hpp"]
+
+# Java Language Server
+[lsp.java]
+name = "Java LSP"
+command = ["java", "-jar", "/path/to/java-language-server.jar"]
+languages = ["java"]
+
+# Ruby Language Server
+[lsp.ruby]
+name = "Solargraph"
+command = ["solargraph", "stdio"]
+languages = ["ruby", "rb"]
+
+# Add more LSP servers as needed...
+# Each LSP server configuration must include:
+# - name: Display name for the server
+# - command: Command and arguments to start the server
+# - languages: List of language identifiers or file extensions
+#
+# Optional fields:
+# - workspace_folders: List of workspace folders to initialize with
+# - initialization_options: Server-specific initialization options
